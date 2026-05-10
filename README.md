@@ -1,6 +1,6 @@
 # mock-robot-api
 
-Local mock REST + WebSocket API that simulates a warehouse AMR (autonomous mobile robot). Use it to develop the inventory webapp's robot-control flow before the real robot SDK is available.
+Local mock REST + WebSocket API simulating a fleet of warehouse AMRs (autonomous mobile robots). Use it to develop the inventory webapp's robot-control flow before the real robot SDK is available.
 
 The whole API is behind a single `IRobot` interface ([src/types.ts](src/types.ts)) — when the real SDK lands, drop in a `RealRobot` adapter and the routes don't change.
 
@@ -15,107 +15,82 @@ npm run build && npm start
 
 Override port with `PORT=5000 npm run dev`.
 
-Health check: `curl http://localhost:4000/health` → `{"ok":true}`
+Spawn multiple robots via env var:
+
+```bash
+ROBOT_IDS=R1,R2,R3 npm run dev
+```
+
+Default is a single robot named `R1`. Health check: `curl http://localhost:4000/health` → `{"ok":true,"robots":["R1","R2","R3"]}`.
 
 ## Robot model
 
-- State machine: `idle` → (`moving` | `picking` | `dropping`) → `idle` (or `error`)
-- Move: ETA = distance between current and target, clamped to 2–6 s
+- State machine per robot: `idle` → (`moving` | `picking` | `dropping`) → `idle` (or `error`)
+- Move ETA = distance between current and target, clamped to 2–6 s
 - Pick / Drop: 1.5 s each
-- Robot rejects new commands while busy or in `error` state (HTTP 409)
+- A robot rejects new commands while busy or in `error` state (HTTP 409)
 - `pick` requires nothing currently held; `drop` requires currently holding something
 
 ## REST endpoints
 
-All POSTs return **HTTP 202** with a job acknowledgement; the actual work happens async. Poll `GET /robot/jobs/:id` or subscribe to the WebSocket for completion.
+All POSTs that start work return **HTTP 202** with a job acknowledgement; the actual work happens async. Poll `GET /robots/:id/jobs/:jobId` or subscribe to the WebSocket for completion.
 
-### `GET /robot/status`
-
-```json
-{
-  "state": "idle",
-  "position": { "x": 0, "y": 0 },
-  "carrying": null,
-  "currentJobId": null,
-  "error": null,
-  "updatedAt": "2026-05-08T01:00:00.000Z"
-}
-```
-
-### `GET /robot/position`
+Job acknowledgement shape:
 
 ```json
-{ "x": 0, "y": 0 }
+{ "job_id": "abc123-...", "status": "accepted", "eta_seconds": 1.5, "robot_id": "R1" }
 ```
 
-### `POST /robot/move`
+### Fleet
+
+`GET /robots` → list all robot statuses
+
+```json
+{ "data": [ { "robotId": "R1", "state": "idle", "position": {"x":0,"y":0}, ... }, ... ] }
+```
+
+### Per-robot
+
+| Method | Path | Body | Purpose |
+|---|---|---|---|
+| GET | `/robots/:id/status` | — | current state, position, carrying, currentJobId |
+| GET | `/robots/:id/position` | — | `{x, y}` |
+| POST | `/robots/:id/move` | `{x, y}` | drive to coordinate |
+| POST | `/robots/:id/pick` | `{shelf_id}` | pick from shelf |
+| POST | `/robots/:id/drop` | `{zone}` | drop at zone |
+| GET | `/robots/:id/jobs/:jobId` | — | poll a single job's terminal state |
+| POST | `/robots/:id/jobs/:jobId/cancel` | — | cancel an accepted/in-progress job |
+| POST | `/robots/:id/clear-error` | — | clear `error` state and resume `idle` |
+
+### Cancel
+
+Returns the cancelled `Job` with `status: "cancelled"`. Cancelling a `completed` / `failed` / `cancelled` job returns 409. The robot returns to `idle` and the side-effect (move/pick/drop) does **not** apply.
 
 ```bash
-curl -X POST http://localhost:4000/robot/move \
-  -H 'Content-Type: application/json' \
-  -d '{"x": 5, "y": 3}'
+curl -X POST http://localhost:4000/robots/R1/jobs/<jobId>/cancel
 ```
 
-```json
-{ "job_id": "abc123-...", "status": "accepted", "eta_seconds": 5.83 }
-```
+### Backwards-compat (single-robot URLs)
 
-### `POST /robot/pick`
-
-```bash
-curl -X POST http://localhost:4000/robot/pick \
-  -H 'Content-Type: application/json' \
-  -d '{"shelf_id": "A-12"}'
-```
-
-```json
-{ "job_id": "def456-...", "status": "accepted", "eta_seconds": 1.5 }
-```
-
-### `POST /robot/drop`
-
-```bash
-curl -X POST http://localhost:4000/robot/drop \
-  -H 'Content-Type: application/json' \
-  -d '{"zone": "Z-OUT-1"}'
-```
-
-```json
-{ "job_id": "ghi789-...", "status": "accepted", "eta_seconds": 1.5 }
-```
-
-### `GET /robot/jobs/:id`
-
-```json
-{
-  "id": "abc123-...",
-  "type": "move",
-  "status": "completed",
-  "etaSeconds": 5.83,
-  "startedAt": "2026-05-08T01:00:00.000Z",
-  "completedAt": "2026-05-08T01:00:05.830Z",
-  "request": { "target": { "x": 5, "y": 3 } },
-  "result": { "position": { "x": 5, "y": 3 }, "carrying": null },
-  "error": null
-}
-```
+`/robot/status`, `/robot/position`, `/robot/move`, `/robot/pick`, `/robot/drop` 307-redirect to the first robot in the fleet.
 
 ### Error responses
 
 - `400` invalid payload (`{ "error": "shelf_id is required" }`)
-- `404` unknown job id or unknown route
-- `409` robot busy / in error / illegal pre-condition (`{ "error": "robot is busy (state=moving); cannot accept move" }`)
+- `404` unknown robot id, unknown job id, unknown route
+- `409` robot busy / in error / illegal pre-condition / job already terminal
 
-## WebSocket — `ws://localhost:4000/robot/stream`
+## WebSocket — `ws://localhost:4000/robots/stream`
 
-Connect to receive real-time status + job updates. The server sends one initial `status` snapshot on connect, then pushes on every state change.
+Connect to receive real-time status + job updates from **every** robot. The server sends one initial `status` snapshot per robot on connect, then pushes on every state change.
 
 ```js
-const ws = new WebSocket('ws://localhost:4000/robot/stream');
+const ws = new WebSocket('ws://localhost:4000/robots/stream');
 ws.onmessage = (e) => {
   const msg = JSON.parse(e.data);
-  if (msg.type === 'status') console.log('robot status', msg.data);
-  if (msg.type === 'job')    console.log('job update', msg.data);
+  // msg.data.robotId tells you which robot
+  if (msg.type === 'status') console.log(msg.data.robotId, 'status', msg.data);
+  if (msg.type === 'job')    console.log(msg.data.robotId, 'job', msg.data);
 };
 ```
 
@@ -123,36 +98,35 @@ Message envelope:
 
 ```ts
 type StreamMessage =
-  | { type: 'status'; data: RobotStatus }
-  | { type: 'job';    data: Job };
+  | { type: 'status'; data: RobotStatus }  // RobotStatus.robotId tags the source
+  | { type: 'job';    data: Job };          // Job.robotId tags the source
 ```
+
+`/robot/stream` (singular) is also accepted as an alias.
 
 ## Architecture — swapping in the real SDK
 
 Consumers only depend on the `IRobot` interface in [src/types.ts](src/types.ts). When the real SDK is ready:
 
-1. Add a new file `src/realRobot.ts` exporting a class that implements `IRobot` and delegates to the SDK.
-2. Swap the constructor in [src/index.ts](src/index.ts):
+1. Add `src/realRobot.ts` exporting a class that implements `IRobot` and delegates to the SDK.
+2. Swap the spawn in [src/index.ts](src/index.ts):
 
    ```diff
-   - const robot = new MockRobot();
-   + const robot = new RealRobot({ host: process.env.ROBOT_HOST });
+   - const fleet = Fleet.spawn(ROBOT_IDS);
+   + const fleet = new Fleet();
+   + for (const id of ROBOT_IDS) fleet.add(new RealRobot(id, { host: process.env.ROBOT_HOST }));
    ```
 
-3. Routes, WS protocol, response shapes, and any webapp code that talked to the mock all keep working unchanged.
+3. Routes, WS protocol, response shapes, and any consumer code that talked to the mock all keep working unchanged.
 
 ## Quick smoke test
 
 ```bash
-# move to (3, 4) — distance 5 → ~5s
-curl -X POST localhost:4000/robot/move -H 'Content-Type: application/json' -d '{"x":3,"y":4}'
-
-# wait, then check
-sleep 6 && curl localhost:4000/robot/status
-
-# pick from shelf A-12
-curl -X POST localhost:4000/robot/pick -H 'Content-Type: application/json' -d '{"shelf_id":"A-12"}'
-
-# attempt second pick while picking — should 409
-curl -X POST localhost:4000/robot/pick -H 'Content-Type: application/json' -d '{"shelf_id":"A-13"}'
+ROBOT_IDS=R1,R2,R3 npm run dev
+# in another terminal:
+curl localhost:4000/robots                                                           # list
+curl -X POST localhost:4000/robots/R1/move -H 'Content-Type: application/json' -d '{"x":3,"y":4}'
+JOB=$(curl -sX POST localhost:4000/robots/R2/move -H 'Content-Type: application/json' -d '{"x":99,"y":99}' | jq -r .job_id)
+curl -X POST "localhost:4000/robots/R2/jobs/$JOB/cancel"                             # cancel mid-flight
+curl localhost:4000/robots/R2/status                                                 # should be idle, position (0,0)
 ```

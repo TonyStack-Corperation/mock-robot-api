@@ -15,8 +15,10 @@ function distance(a: Position, b: Position): number {
 }
 
 export class MockRobot implements IRobot {
+  readonly id: string;
+
   private state: RobotState = 'idle';
-  private position: Position = { x: 0, y: 0 };
+  private position: Position;
   private carrying: string | null = null;
   private currentJobId: string | null = null;
   private error: string | null = null;
@@ -25,10 +27,20 @@ export class MockRobot implements IRobot {
   private jobs = new Map<string, Job>();
   private listeners = new Set<(msg: StreamMessage) => void>();
 
+  // Track in-flight timers so cancel() can clear them
+  private startTimer: ReturnType<typeof setTimeout> | null = null;
+  private completeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(id: string, startPosition: Position = { x: 0, y: 0 }) {
+    this.id = id;
+    this.position = { ...startPosition };
+  }
+
   // ---- Public API ----
 
   getStatus(): RobotStatus {
     return {
+      robotId: this.id,
       state: this.state,
       position: { ...this.position },
       carrying: this.carrying,
@@ -83,6 +95,33 @@ export class MockRobot implements IRobot {
     return job;
   }
 
+  cancel(jobId: string): Job {
+    const job = this.jobs.get(jobId);
+    if (!job) throw new Error('job not found');
+    if (job.status === 'completed' || job.status === 'failed' || job.status === 'cancelled') {
+      throw new Error(`job is already ${job.status}; cannot cancel`);
+    }
+
+    if (this.currentJobId === jobId) {
+      // Clear pending timers so the side-effect doesn't fire
+      if (this.startTimer) { clearTimeout(this.startTimer); this.startTimer = null; }
+      if (this.completeTimer) { clearTimeout(this.completeTimer); this.completeTimer = null; }
+    }
+
+    const updated = this.updateJob(jobId, {
+      status: 'cancelled',
+      completedAt: nowIso(),
+      error: 'cancelled',
+    })!;
+    if (this.currentJobId === jobId) this.setState('idle', null);
+    return updated;
+  }
+
+  clearError() {
+    this.error = null;
+    if (this.state === 'error') this.setState('idle', null);
+  }
+
   onChange(listener: (msg: StreamMessage) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
@@ -102,6 +141,7 @@ export class MockRobot implements IRobot {
   private acceptJob(type: JobType, request: Record<string, unknown>, etaSeconds: number): Job {
     const job: Job = {
       id: randomUUID(),
+      robotId: this.id,
       type,
       status: 'accepted',
       etaSeconds: Number(etaSeconds.toFixed(2)),
@@ -117,16 +157,21 @@ export class MockRobot implements IRobot {
   }
 
   private runJob(job: Job, busyState: RobotState, onComplete: () => void) {
-    // Transition: accepted → in_progress (immediate) → completed (after eta)
-    setTimeout(() => {
+    this.startTimer = setTimeout(() => {
+      this.startTimer = null;
       this.setState(busyState, job.id);
       this.updateJob(job.id, { status: 'in_progress' });
     }, 0);
 
-    setTimeout(() => {
+    this.completeTimer = setTimeout(() => {
+      this.completeTimer = null;
       try {
         onComplete();
-        this.updateJob(job.id, { status: 'completed', completedAt: nowIso(), result: this.snapshotResult() });
+        this.updateJob(job.id, {
+          status: 'completed',
+          completedAt: nowIso(),
+          result: this.snapshotResult(),
+        });
         this.setState('idle', null);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -151,12 +196,13 @@ export class MockRobot implements IRobot {
     this.emit({ type: 'status', data: this.getStatus() });
   }
 
-  private updateJob(id: string, patch: Partial<Job>) {
+  private updateJob(id: string, patch: Partial<Job>): Job | null {
     const existing = this.jobs.get(id);
-    if (!existing) return;
+    if (!existing) return null;
     const updated = { ...existing, ...patch };
     this.jobs.set(id, updated);
     this.emit({ type: 'job', data: updated });
+    return updated;
   }
 
   private emit(msg: StreamMessage) {
